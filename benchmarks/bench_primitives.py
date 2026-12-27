@@ -208,6 +208,71 @@ def bench_dit_and_retrieve():
         print(f"  M={M:5d} slots | FA2: {ms_s:6.2f} ms | exact_fwd: {ms_e:6.2f} ms ({ms_s/ms_e:4.2f}x) | sparse_fwd: {ms_p:6.2f} ms ({ms_s/ms_p:4.2f}x)")
 
 
+def bench_prefix_attention():
+    dev = torch.device("cuda:0")
+    print("\n=== 5. flashback.prefix_attention (Long-Prompt GRPO / Dr. GRPO, Hq=16, Hkv=8, D=128, BF16) ===")
+    for (G, P, C) in [(8, 4096, 1024), (8, 8192, 1024), (16, 8192, 1024)]:
+        B, Hq, Hkv, D = 1, 16, 8, 128
+        g_rep = Hq // Hkv
+        torch.manual_seed(13)
+        # Realistic long-prompt attention: sink token + sparse relevant prompt blocks + local completion
+        sink_dir = F.normalize(torch.randn(B, Hkv, 1, D, device=dev, dtype=torch.float32), dim=-1)
+        q_sink = sink_dir[:, :, None, :, :].expand(B, Hkv, g_rep, 1, D).reshape(B, Hq, 1, D)
+
+        qp = (q_sink * 9.5 + 0.6 * torch.randn(B, Hq, P, D, device=dev)).to(torch.bfloat16).contiguous()
+        kp = (0.6 * torch.randn(B, Hkv, P, D, device=dev)).to(torch.bfloat16).contiguous()
+        kp[:, :, 0:1, :] += (sink_dir * 14.0).to(torch.bfloat16)
+        kp[:, :, 512:576, :] += (sink_dir * 11.5).to(torch.bfloat16)
+        vp = torch.randn(B, Hkv, P, D, device=dev, dtype=torch.bfloat16).contiguous()
+
+        qc = (q_sink.unsqueeze(1) * 9.5 + 0.6 * torch.randn(B, G, Hq, C, D, device=dev)).to(torch.bfloat16).contiguous()
+        kc = (0.6 * torch.randn(B, G, Hkv, C, D, device=dev)).to(torch.bfloat16).contiguous()
+        vc = torch.randn(B, G, Hkv, C, D, device=dev, dtype=torch.bfloat16).contiguous()
+        doc = torch.randn_like(qc)
+
+        # Naive dense FA2 baseline: duplicate prefix G times into [G, H, P+C, D]
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(dev)
+        def fa2_dense():
+            kp1 = kp.detach().requires_grad_(True); vp1 = vp.detach().requires_grad_(True)
+            qp1 = qp.detach().requires_grad_(True)
+            qc1 = qc.detach().requires_grad_(True); kc1 = kc.detach().requires_grad_(True); vc1 = vc.detach().requires_grad_(True)
+            q_cat = torch.cat([qp1.unsqueeze(1).expand(B, G, Hq, P, D), qc1], dim=3).reshape(B * G, Hq, P + C, D)
+            k_cat = torch.cat([kp1.unsqueeze(1).expand(B, G, Hkv, P, D), kc1], dim=3).reshape(B * G, Hkv, P + C, D)
+            v_cat = torch.cat([vp1.unsqueeze(1).expand(B, G, Hkv, P, D), vc1], dim=3).reshape(B * G, Hkv, P + C, D)
+            o_cat = F.scaled_dot_product_attention(q_cat, k_cat, v_cat, is_causal=True, enable_gqa=True)
+            oc = o_cat.view(B, G, Hq, P + C, D)[:, :, :, P:, :]
+            oc.backward(doc)
+        fa2_dense()
+        mb_fa2 = torch.cuda.max_memory_allocated(dev) / 1e6
+        ms_fa2 = _bench_ms(fa2_dense, warmup=2, iters=6)
+
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(dev)
+        def fb_ex():
+            qp1, kp1, vp1 = qp.detach().requires_grad_(True), kp.detach().requires_grad_(True), vp.detach().requires_grad_(True)
+            qc1, kc1, vc1 = qc.detach().requires_grad_(True), kc.detach().requires_grad_(True), vc.detach().requires_grad_(True)
+            _, oc = flashback.prefix_attention(qp1, kp1, vp1, qc1, kc1, vc1, mode="exact_fwd", alpha=8.0, pi_min=0.02)
+            oc.backward(doc)
+        fb_ex()
+        mb_ex = torch.cuda.max_memory_allocated(dev) / 1e6
+        ms_ex = _bench_ms(fb_ex, warmup=2, iters=6)
+
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(dev)
+        def fb_sp():
+            qp1, kp1, vp1 = qp.detach().requires_grad_(True), kp.detach().requires_grad_(True), vp.detach().requires_grad_(True)
+            qc1, kc1, vc1 = qc.detach().requires_grad_(True), kc.detach().requires_grad_(True), vc.detach().requires_grad_(True)
+            _, oc = flashback.prefix_attention(qp1, kp1, vp1, qc1, kc1, vc1, mode="sparse_fwd", tau=0.95, m_cold=2)
+            oc.backward(doc)
+        fb_sp()
+        mb_sp = torch.cuda.max_memory_allocated(dev) / 1e6
+        ms_sp = _bench_ms(fb_sp, warmup=2, iters=6)
+
+        print(
+            f"  G={G:2d}, P={P:5d}, C={C:4d} | Dense FA2: {ms_fa2:6.2f}ms ({mb_fa2:5.0f}MB) | "
+            f"exact_fwd: {ms_ex:6.2f}ms ({ms_fa2/ms_ex:4.2f}x, {mb_ex:4.0f}MB = {mb_fa2/mb_ex:.1f}x less) | "
+            f"sparse_fwd: {ms_sp:5.2f}ms ({ms_fa2/ms_sp:5.2f}x)"
+        )
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=str, default=os.environ.get("FLASHBACK_DATA_DIR"))
@@ -215,3 +280,4 @@ if __name__ == "__main__":
     bench_kl_div(args.data_dir)
     bench_infonce()
     bench_dit_and_retrieve()
+    bench_prefix_attention()

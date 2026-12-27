@@ -415,12 +415,111 @@ def test_infonce_exact_symmetric_and_unbiased():
     print(f"PASS test_infonce_exact_symmetric_and_unbiased (single_dQ={avg_s:.4f} -> 64-seed mean dQ={e_dq:.4f}, dK={e_dk:.4f}, dScale_z={ds_z:.2f})")
 
 
+def test_prefix_attention_exact_and_unbiased():
+    """Verify Shared-Prefix Group Attention against dense concatenated G*(P+C) SDPA on all 6 grads."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(55)
+
+    # 1. Exact parity with GQA, non-64 P & C, both with do_prefix != None and do_prefix == None (Dr. GRPO!)
+    B, G, Hq, Hkv, P, C, D = 1, 4, 8, 2, 277, 139, 64
+    qp = torch.randn(B, Hq, P, D, device=dev, dtype=torch.bfloat16)
+    kp = torch.randn(B, Hkv, P, D, device=dev, dtype=torch.bfloat16)
+    vp = torch.randn(B, Hkv, P, D, device=dev, dtype=torch.bfloat16)
+    qc = torch.randn(B, G, Hq, C, D, device=dev, dtype=torch.bfloat16)
+    kc = torch.randn(B, G, Hkv, C, D, device=dev, dtype=torch.bfloat16)
+    vc = torch.randn(B, G, Hkv, C, D, device=dev, dtype=torch.bfloat16)
+    dop = torch.randn_like(qp)
+    doc = torch.randn_like(qc)
+    g_rep = Hq // Hkv
+
+    for use_prefix_loss in (True, False):
+        # Naive dense reference: duplicate prefix G times and run causal SDPA on [B*G, H, P+C, D]
+        qp_r = qp.float().requires_grad_(True)
+        kp_r = kp.float().requires_grad_(True)
+        vp_r = vp.float().requires_grad_(True)
+        qc_r = qc.float().requires_grad_(True)
+        kc_r = kc.float().requires_grad_(True)
+        vc_r = vc.float().requires_grad_(True)
+
+        q_cat = torch.cat([qp_r.unsqueeze(1).expand(B, G, Hq, P, D), qc_r], dim=3).reshape(B * G, Hq, P + C, D)
+        k_cat = torch.cat([kp_r.unsqueeze(1).expand(B, G, Hkv, P, D), kc_r], dim=3).reshape(B * G, Hkv, P + C, D)
+        v_cat = torch.cat([vp_r.unsqueeze(1).expand(B, G, Hkv, P, D), vc_r], dim=3).reshape(B * G, Hkv, P + C, D)
+        o_cat = F.scaled_dot_product_attention(q_cat, _repeat_kv(k_cat, g_rep), _repeat_kv(v_cat, g_rep), is_causal=True)
+        o_cat = o_cat.view(B, G, Hq, P + C, D)
+        op_ref = o_cat[:, 0, :, :P, :]
+        oc_ref = o_cat[:, :, :, P:, :]
+        scalar_ref = (oc_ref * doc.float()).sum()
+        if use_prefix_loss:
+            scalar_ref = scalar_ref + (op_ref * dop.float()).sum()
+        d_ref = torch.autograd.grad(scalar_ref, (qp_r, kp_r, vp_r, qc_r, kc_r, vc_r), allow_unused=True)
+        d_ref = tuple(torch.zeros_like(t) if g is None else g for g, t in zip(d_ref, (qp_r, kp_r, vp_r, qc_r, kc_r, vc_r)))
+
+        qp_f, kp_f, vp_f = qp.clone().requires_grad_(True), kp.clone().requires_grad_(True), vp.clone().requires_grad_(True)
+        qc_f, kc_f, vc_f = qc.clone().requires_grad_(True), kc.clone().requires_grad_(True), vc.clone().requires_grad_(True)
+        op_fb, oc_fb = flashback.prefix_attention(qp_f, kp_f, vp_f, qc_f, kc_f, vc_f, mode="exact_fwd", pi_min=1.0, seed=42)
+        scalar_fb = (oc_fb * doc).sum() + ((op_fb * dop).sum() if use_prefix_loss else 0.0)
+        d_fb = torch.autograd.grad(scalar_fb, (qp_f, kp_f, vp_f, qc_f, kc_f, vc_f))
+
+        assert _rel_err(op_fb, op_ref) < 1.5e-2
+        assert _rel_err(oc_fb, oc_ref) < 1.5e-2
+        for idx, (gf, gr) in enumerate(zip(d_fb, d_ref)):
+            if gr.norm().item() < 1e-6:
+                assert gf.float().norm().item() < 1e-5
+            else:
+                assert _rel_err(gf, gr) < 2.5e-2, f"prefix_attn grad[{idx}] mismatch (ploss={use_prefix_loss}): {_rel_err(gf, gr)}"
+
+    # 2. Strict 64-seed zero-bias test on ALL 6 gradients in genuinely sparse mode="exact_fwd"
+    B, G, Hq, Hkv, P, C, D = 1, 3, 2, 2, 512, 128, 64
+    qp32 = torch.randn(B, Hq, P, D, device=dev, dtype=torch.float32)
+    kp32 = torch.randn(B, Hkv, P, D, device=dev, dtype=torch.float32)
+    vp32 = torch.randn(B, Hkv, P, D, device=dev, dtype=torch.float32)
+    qc32 = torch.randn(B, G, Hq, C, D, device=dev, dtype=torch.float32)
+    kc32 = torch.randn(B, G, Hkv, C, D, device=dev, dtype=torch.float32)
+    vc32 = torch.randn(B, G, Hkv, C, D, device=dev, dtype=torch.float32)
+    # Peaked prefix sink + matched prompt block
+    qp32[:, :, :, :8] += 1.3; qc32[:, :, :, :, :8] += 1.3; kp32[:, :, :64, :8] += 1.8
+    dop32 = torch.randn_like(qp32); doc32 = torch.randn_like(qc32)
+
+    qp_r, kp_r, vp_r = qp32.clone().requires_grad_(True), kp32.clone().requires_grad_(True), vp32.clone().requires_grad_(True)
+    qc_r, kc_r, vc_r = qc32.clone().requires_grad_(True), kc32.clone().requires_grad_(True), vc32.clone().requires_grad_(True)
+    q_cat = torch.cat([qp_r.unsqueeze(1).expand(B, G, Hq, P, D), qc_r], dim=3).reshape(B * G, Hq, P + C, D)
+    k_cat = torch.cat([kp_r.unsqueeze(1).expand(B, G, Hkv, P, D), kc_r], dim=3).reshape(B * G, Hkv, P + C, D)
+    v_cat = torch.cat([vp_r.unsqueeze(1).expand(B, G, Hkv, P, D), vc_r], dim=3).reshape(B * G, Hkv, P + C, D)
+    o_cat = F.scaled_dot_product_attention(q_cat, k_cat, v_cat, is_causal=True).view(B, G, Hq, P + C, D)
+    d_ref = torch.autograd.grad((o_cat[:, 0, :, :P, :] * dop32).sum() + (o_cat[:, :, :, P:, :] * doc32).sum(), (qp_r, kp_r, vp_r, qc_r, kc_r, vc_r))
+
+    n_seeds = 64
+    sums = [torch.zeros_like(g) for g in d_ref]
+    sing_dkp = 0.0; sing_dqc = 0.0
+    for s in range(n_seeds):
+        ins = [t.clone().requires_grad_(True) for t in (qp32, kp32, vp32, qc32, kc32, vc32)]
+        op_s, oc_s = flashback.prefix_attention(*ins, mode="exact_fwd", alpha=5.0, pi_min=0.10, seed=1200 + s)
+        gs = torch.autograd.grad((op_s * dop32).sum() + (oc_s * doc32).sum(), ins)
+        for i in range(6):
+            sums[i] += gs[i]
+        sing_dkp += _rel_err(gs[1], d_ref[1])
+        sing_dqc += _rel_err(gs[3], d_ref[3])
+
+    e_dkp = _rel_err(sums[1] / n_seeds, d_ref[1])
+    e_dqc = _rel_err(sums[3] / n_seeds, d_ref[3])
+    assert sing_dkp / n_seeds > 1e-2 and e_dkp < (sing_dkp / n_seeds) / 4.5
+    assert sing_dqc / n_seeds > 1e-2 and e_dqc < (sing_dqc / n_seeds) / 4.5
+
+    # 3. Sparse Fwd smoke test
+    ins_sp = [t.to(torch.bfloat16).clone().requires_grad_(True) for t in (qp32, kp32, vp32, qc32, kc32, vc32)]
+    op_sp, oc_sp = flashback.prefix_attention(*ins_sp, mode="sparse_fwd", tau=0.95, m_cold=2, seed=42)
+    ((op_sp.float() * dop32).sum() + (oc_sp.float() * doc32).sum()).backward()
+    assert all(torch.isfinite(t.grad).all() for t in ins_sp)
+    print(f"PASS test_prefix_attention_exact_and_unbiased (dK_pre: {sing_dkp/n_seeds:.4f}->{e_dkp:.4f}, dQ_comp: {sing_dqc/n_seeds:.4f}->{e_dqc:.4f})")
+
+
 if __name__ == "__main__":
     test_attention_exact_fwd_and_full_bwd_parity()
     test_attention_exact_fwd_ht_bwd_unbiased()
     test_attention_sparse_fwd_mode()
     test_attention_noncausal_cross_and_retrieve()
+    test_prefix_attention_exact_and_unbiased()
     test_cross_entropy_exact_and_unbiased()
     test_kl_div_fwd_and_reverse_unbiased()
     test_infonce_exact_symmetric_and_unbiased()
-    print("\nALL 7 FLASHBACK TEST SUITES PASSED!")
+    print("\nALL 8 FLASHBACK TEST SUITES PASSED!")

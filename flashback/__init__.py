@@ -4,12 +4,14 @@ from flashback.attention import attention, retrieve
 from flashback.contrastive import infonce
 from flashback.cross_entropy import cross_entropy
 from flashback.kl_div import kl_div
+from flashback.prefix_attention import prefix_attention
 
 __all__ = [
     "attention",
+    "prefix_attention",
     "cross_entropy",
     "kl_div",
     "infonce",
     "retrieve",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"

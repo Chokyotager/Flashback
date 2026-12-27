@@ -2,7 +2,7 @@
 
 **Flashback** provides standalone Triton primitives that accelerate softmax-bottlenecked Transformer and retrieval operators — **Attention** (causal, bidirectional/DiT, cross-attention), **large-vocabulary Cross-Entropy**, **Distillation / RLHF KL-Divergence**, **InfoNCE / CLIP Contrastive Loss**, and **Differentiable Memory Retrieval** — using exact tiled forward passes and unbiased Horvitz–Thompson (HT) sparse backward passes.
 
-- **Five drop-in primitives:** `flashback.attention`, `flashback.cross_entropy`, `flashback.kl_div`, `flashback.infonce`, and `flashback.retrieve`.
+- **Six drop-in primitives:** `flashback.attention`, `flashback.prefix_attention`, `flashback.cross_entropy`, `flashback.kl_div`, `flashback.infonce`, and `flashback.retrieve`.
 - **Strictly unbiased by default (`0.0000` gradient bias):** Exact tiled forward yields the exact log-sum-exp denominator (`Lse`), making every backward gradient a plain linear sum that can be sparsely HT-sampled without Jensen or SNIS bias.
 - **Optional long-context sparse forward (`mode="sparse_fwd"`):** Computes structural anchor blocks first in SRAM, then uses an `O(NB²)` joint-variance Gaussian cumulant screen against exact anchor mass to stop early and HT-sample the remaining cold tail — accelerating **both** forward and backward while cutting training drift `2.0×–2.4×` below deterministic top-`k` truncation.
 - **Minimal dependencies:** Pure PyTorch + Triton (`BF16`, `FP16`, `FP32`), zero custom C++/CUDA builds, zero GPU→CPU synchronisation in Attention and InfoNCE.
@@ -18,16 +18,19 @@ import flashback
 out = flashback.attention(q, k, v, is_causal=True, mode="exact_fwd")
 out_sp = flashback.attention(q, k, v, is_causal=True, mode="sparse_fwd", tau=0.95, m_cold=2)
 
-# 2. Fused LM-Head + Cross-Entropy (ExHT)
+# 2. Shared-Prefix Group Attention for GRPO / Dr. GRPO (`G` completions sharing one `P`-token prompt)
+o_pre, o_comp = flashback.prefix_attention(q_pre, k_pre, v_pre, q_comp, k_comp, v_comp, mode="exact_fwd")
+
+# 3. Fused LM-Head + Cross-Entropy (ExHT)
 loss_ce = flashback.cross_entropy(hidden, lm_head.weight, targets)
 
-# 3. Fused LM-Head KL-Divergence (reverse=False: Distillation; reverse=True: RLHF / GRPO)
+# 4. Fused LM-Head KL-Divergence (reverse=False: Distillation; reverse=True: RLHF / GRPO)
 loss_kl = flashback.kl_div(h_student, w_student, h_teacher, w_teacher, reverse=True)
 
-# 4. 2D Block-HT InfoNCE / CLIP Contrastive Loss (never materialises [N, M] logits)
+# 5. 2D Block-HT InfoNCE / CLIP Contrastive Loss (never materialises [N, M] logits)
 loss_clip = flashback.infonce(img_emb, txt_emb, temperature=0.05, symmetric=True)
 
-# 5. Differentiable Large-Memory Retrieval (live unbiased gradients to cold memory slots)
+# 6. Differentiable Large-Memory Retrieval (live unbiased gradients to cold memory slots)
 mem_out = flashback.retrieve(queries, mem_keys, mem_values, mode="exact_fwd")
 ```
 
@@ -107,6 +110,7 @@ When exact hot blocks lock down $`1 - \epsilon \ge \tau`$ of softmax mass, addin
 | **`infonce`** (Symmetric CLIP, `N=16,384, D=512`) | `72.46 ms` (`5,436 MB`) | **`64.16 ms`** (`219 MB`) | **`1.13×`** | **`24.8×` less** |
 | **`infonce`** (Symmetric CLIP, `N=32,768, D=512`) | OOM (`>12 GB`) | **`159.47 ms`** (`439 MB`) | **no-OOM** | **fits 12 GB** |
 | **`attention(is_causal=False)`** (DiT-style, `T=12,288`) | `72.87 ms` (FA2) | `33.41 ms` (`exact`) / **`7.30 ms`** (`sparse`) | **`2.18×` / `9.98×`** | — |
+| **`prefix_attention`** (GRPO/Dr. GRPO, `G=16, P=8192, C=1024`) | `348.01 ms` (`7,535 MB`) | `51.68 ms` (`exact`) / **`32.58 ms`** (`sparse`) | **`6.73×` / `10.68×`** | **`6.0×` less** |
 | **`retrieve`** (`M=65,536` slots, `T_q=2,048`) | `33.19 ms` (FA2) | `17.01 ms` (`exact`) / **`5.27 ms`** (`sparse`) | **`1.95×` / `6.30×`** | — |
 
 ### Training Parity: 30-Step `Qwen3-0.6B` Finetuning (`seq=4096`, `122.9k` C4 Tokens, Held-Out Exact Val)
