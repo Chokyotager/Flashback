@@ -1,15 +1,17 @@
-"""Compare Attention modes in 30-step Qwen3-0.6B training on real C4 tokens (seq=4096):
-  1. Exact PyTorch SDPA (FlashAttention-2)
-  2. Flashback exact_fwd (Exact Fwd + Strictly Unbiased Block-HT Bwd)
-  3. Flashback sparse_fwd HT (Z_struct + Cumulant + HT cold, tau=0.90 & 0.95)
-  4. Flashback sparse_fwd trunc (Z_struct + Cumulant deterministic trunc, tau=0.90 & 0.95)
+"""3-seed convergence benchmark on 28-layer Qwen3-0.6B (seq=4096, C4 tokens).
 
-All 4 runs use identical init weights, C4 token stream, AdamW schedule, and exact chunked
-cross-entropy, and evaluate held-out EXACT SDPA validation loss on C4 val!
+Compares on identical per-seed C4 token streams, AdamW schedule, and exact held-out C4 val loss:
+  1. Exact SDPA (FA2) + Exact Chunked CE
+  2. Flashback exact_fwd + Flashback ExHT CE (strictly 0.0000 bias full stack)
+  3. Flashback sparse_fwd HT (tau=0.95+2) + Flashback ExHT CE
+  4. Flashback sparse_fwd trunc (tau=0.95, no HT) + Flashback ExHT CE
+
+Saves per-seed and aggregated mean/min/max traces to `runs/qwen_convergence.json`.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -32,6 +34,7 @@ def _load_split_tokens(data_dir: str | None, split: str, min_tokens: int) -> np.
         if p.exists():
             return np.memmap(p, dtype=np.int32, mode="r")
     from datasets import load_dataset
+
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
     ds = load_dataset("allenai/c4", "en", split=split, streaming=True)
     ids: list[int] = []
@@ -62,6 +65,7 @@ def patch_qwen_attn(model, attn_kw: dict | None):
                 o = flashback.attention(q, k, v, **kw)
                 o = o.transpose(1, 2).reshape(*ish, -1).contiguous()
                 return m.o_proj(o), None
+
             return cf
 
         attn.forward = make_fwd(attn, attn_kw)
@@ -74,93 +78,175 @@ def unpatch(orig):
 
 
 @torch.no_grad()
-def eval_exact_val(model, val_ids: torch.Tensor, chunk_size: int = 1024) -> float:
+def eval_exact_val(model, val_chunks: list[torch.Tensor]) -> float:
     """Evaluate exact held-out validation loss using exact SDPA and exact chunked CE."""
+    was_train = model.training
     model.eval()
-    h = model.model(input_ids=val_ids[:, :-1]).last_hidden_state[0]
-    w = model.lm_head.weight
-    tgts = val_ids[0, 1:]
-    # Exact loss (no grad needed)
-    loss = flashback.cross_entropy(h, w, tgts, chunk_size=chunk_size)
-    return float(loss.item())
+    total_loss = 0.0
+    for val_ids in val_chunks:
+        h = model.model(input_ids=val_ids[:, :-1]).last_hidden_state[0]
+        loss = flashback.cross_entropy(h, model.lm_head.weight, val_ids[0, 1:], chunk_size=1024)
+        total_loss += float(loss.item())
+    if was_train:
+        model.train()
+    return total_loss / len(val_chunks)
 
 
-def run_train(
-    name: str,
-    base_state: dict,
+def run_single_seed(
     model,
-    train_arr: np.memmap,
-    val_ids: torch.Tensor,
+    base_state: dict,
+    train_arr: np.ndarray,
+    val_chunks: list[torch.Tensor],
     attn_kw: dict | None,
-    steps: int = 30,
-    seq_len: int = 4096,
-    lr: float = 2e-5,
-):
+    use_exht_ce: bool,
+    seed: int,
+    seed_idx: int,
+    steps: int,
+    eval_every: int,
+    seq_len: int,
+    lr: float,
+    val0: float,
+) -> dict:
     dev = torch.device("cuda:0")
     model.load_state_dict(base_state)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=True)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.1)
     orig = patch_qwen_attn(model, attn_kw)
 
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    # Distinct C4 token slice per seed so Exact baseline also has realistic multi-seed spread
+    base_off = seed_idx * (steps + 4) * (seq_len + 1)
+
+    trace = [{"step": 0, "val_loss": val0}]
     t0 = time.perf_counter()
-    train_losses = []
     try:
-        for st in range(steps):
-            off = st * (seq_len + 1)
+        for st in range(1, steps + 1):
+            off = base_off + (st - 1) * (seq_len + 1)
             ids = torch.from_numpy(np.array(train_arr[off : off + seq_len + 1], dtype=np.int64)).to(dev).unsqueeze(0)
             opt.zero_grad(set_to_none=True)
             h = model.model(input_ids=ids[:, :-1]).last_hidden_state[0]
-            # Use exact chunked CE (pi_min=1.0 -> exact dH/dW) so ONLY Attention differs across runs!
-            loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, pi_min=1.0)
+            if use_exht_ce:
+                loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, alpha=16.0, beta=1.0, pi_min=1.0 / 512.0)
+            else:
+                loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, pi_min=1.0)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            train_losses.append(float(loss.item()))
+            sched.step()
+
+            if st % eval_every == 0 or st == steps:
+                # Temporarily unpatch & disable checkpointing for exact held-out val eval
+                unpatch(orig)
+                model.gradient_checkpointing_disable()
+                vl = eval_exact_val(model, val_chunks)
+                trace.append({"step": st, "val_loss": vl})
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                orig = patch_qwen_attn(model, attn_kw)
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
     finally:
         unpatch(orig)
+        model.gradient_checkpointing_disable()
 
-    model.gradient_checkpointing_disable()
-    val_loss = eval_exact_val(model, val_ids)
-    print(
-        f"{name:36s} | Exact Val Loss = {val_loss:.5f} (PPL {math.exp(val_loss):6.3f}) | "
-        f"Mean Train = {np.mean(train_losses[-5:]):.4f} | Time = {elapsed:5.1f}s ({elapsed/steps*1000:.0f} ms/st)",
-        flush=True,
-    )
-    return val_loss
+    return {"seed": seed, "elapsed_s": elapsed, "trace": trace}
+
+
+def aggregate_runs(runs: list[dict]) -> dict:
+    steps = [p["step"] for p in runs[0]["trace"]]
+    agg_trace = []
+    for i, st in enumerate(steps):
+        vals = [r["trace"][i]["val_loss"] for r in runs]
+        agg_trace.append({
+            "step": st,
+            "val_loss": float(np.mean(vals)),
+            "val_loss_min": float(np.min(vals)),
+            "val_loss_max": float(np.max(vals)),
+        })
+    return {
+        "final_mean": agg_trace[-1]["val_loss"],
+        "final_min": agg_trace[-1]["val_loss_min"],
+        "final_max": agg_trace[-1]["val_loss_max"],
+        "elapsed_mean_s": float(np.mean([r["elapsed_s"] for r in runs])),
+        "trace": agg_trace,
+        "seeds": runs,
+    }
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=str, default=os.environ.get("FLASHBACK_DATA_DIR"))
-    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--steps", type=int, default=50)
+    ap.add_argument("--eval-every", type=int, default=10)
     ap.add_argument("--seq-len", type=int, default=4096)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    ap.add_argument("--out", type=str, default="runs/qwen_convergence.json")
     args = ap.parse_args()
 
     dev = torch.device("cuda:0")
-    seq_len = args.seq_len
-    steps = args.steps
-    train_arr = _load_split_tokens(args.data_dir, "train", min_tokens=steps * (seq_len + 1))
-    val_arr = _load_split_tokens(args.data_dir, "validation", min_tokens=8192 + seq_len + 1)
-    val_ids = torch.from_numpy(np.array(val_arr[8192 : 8192 + seq_len + 1], dtype=np.int64)).to(dev).unsqueeze(0)
+    n_seeds = len(args.seeds)
+    train_needed = n_seeds * (args.steps + 4) * (args.seq_len + 1)
+    val_needed = 4 * (args.seq_len + 1) + 8192
+    train_arr = _load_split_tokens(args.data_dir, "train", min_tokens=train_needed)
+    val_arr = _load_split_tokens(args.data_dir, "validation", min_tokens=val_needed)
+
+    # 3 held-out 4096-token C4 val windows (12,288 val tokens) for low-noise exact validation
+    val_chunks = [
+        torch.from_numpy(np.array(val_arr[8192 + k * (args.seq_len + 1) : 8192 + (k + 1) * (args.seq_len + 1)], dtype=np.int64)).to(dev).unsqueeze(0)
+        for k in range(3)
+    ]
 
     model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.bfloat16).to(dev)
     base_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    val0 = eval_exact_val(model, val_chunks)
+    print(f"=== {n_seeds}-Seed Qwen3-0.6B Convergence (seq={args.seq_len}, {args.steps} steps, lr={args.lr}) ===", flush=True)
+    print(f"Step-0 Exact Val Loss (12.3k C4 val tokens): {val0:.5f} (PPL {math.exp(val0):.3f})\n", flush=True)
 
-    v0 = eval_exact_val(model, val_ids)
-    print(f"=== {steps}-Step Qwen3-0.6B Training Comparison (seq={seq_len}, {steps*seq_len/1e3:.1f}k C4 tokens, AdamW lr=2e-5) ===")
-    print(f"Step-0 Exact Val Loss = {v0:.5f} (PPL {math.exp(v0):.3f})\n", flush=True)
+    methods = [
+        ("exact", "Exact SDPA + Exact CE", None, False),
+        ("exact_fwd", "Flashback exact_fwd + ExHT CE", dict(mode="exact_fwd", alpha=8.0, pi_min=0.02), True),
+        ("sparse_ht", "Flashback sparse_fwd HT (tau=0.95) + ExHT", dict(mode="sparse_fwd", tau=0.95, m_cold=2, use_ht_fwd=True), True),
+        ("sparse_trunc", "Flashback sparse_fwd trunc (tau=0.95)", dict(mode="sparse_fwd", tau=0.95, m_cold=0, use_ht_fwd=False), False),
+    ]
 
-    run_train("1. Exact SDPA (FA2 baseline)", base_state, model, train_arr, val_ids, None, steps=steps, seq_len=seq_len)
-    run_train("2. Flashback exact_fwd (a=8, pm=.02)", base_state, model, train_arr, val_ids, dict(mode="exact_fwd", alpha=8.0, pi_min=0.02), steps=steps, seq_len=seq_len)
-    run_train("3. Flashback sp_fwd HT    (tau=0.95)", base_state, model, train_arr, val_ids, dict(mode="sparse_fwd", tau=0.95, m_cold=2, use_ht_fwd=True), steps=steps, seq_len=seq_len)
-    run_train("4. Flashback sp_fwd trunc (tau=0.95)", base_state, model, train_arr, val_ids, dict(mode="sparse_fwd", tau=0.95, m_cold=0, use_ht_fwd=False), steps=steps, seq_len=seq_len)
-    run_train("5. Flashback sp_fwd HT    (tau=0.90)", base_state, model, train_arr, val_ids, dict(mode="sparse_fwd", tau=0.90, m_cold=2, use_ht_fwd=True), steps=steps, seq_len=seq_len)
-    run_train("6. Flashback sp_fwd trunc (tau=0.90)", base_state, model, train_arr, val_ids, dict(mode="sparse_fwd", tau=0.90, m_cold=0, use_ht_fwd=False), steps=steps, seq_len=seq_len)
+    results = {
+        "model": "Qwen/Qwen3-0.6B",
+        "gpu": torch.cuda.get_device_name(0),
+        "seq_len": args.seq_len,
+        "steps": args.steps,
+        "eval_every": args.eval_every,
+        "lr": args.lr,
+        "seeds": args.seeds,
+        "val0": val0,
+        "methods": {},
+    }
+
+    for key, label, attn_kw, use_exht in methods:
+        runs = []
+        for s_idx, seed in enumerate(args.seeds):
+            r = run_single_seed(
+                model, base_state, train_arr, val_chunks, attn_kw, use_exht,
+                seed=seed, seed_idx=s_idx, steps=args.steps, eval_every=args.eval_every,
+                seq_len=args.seq_len, lr=args.lr, val0=val0,
+            )
+            runs.append(r)
+            print(f"  [{key:12s}] seed={seed} | final val={r['trace'][-1]['val_loss']:.5f} | {r['elapsed_s']:.1f}s", flush=True)
+        agg = aggregate_runs(runs)
+        results["methods"][key] = {"label": label, **agg}
+        print(
+            f"=> {label:42s} | mean={agg['final_mean']:.5f} [{agg['final_min']:.5f}..{agg['final_max']:.5f}] "
+            f"(PPL {math.exp(agg['final_mean']):.3f})\n",
+            flush=True,
+        )
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(f"Saved convergence results to {out_path}")
 
 
 if __name__ == "__main__":
