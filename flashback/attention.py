@@ -568,7 +568,7 @@ def _fb_attn_bwd_dq_kernel(
 
 @triton.jit
 def _fb_attn_bwd_dkv_kernel(
-    Q, K, V, dO, Lse, D, dK_q, dV_q,
+    Q, K, V, dO, Lse, D, dK, dV,
     ColIdx, ColW, ColCnt,
     stride_qb, stride_qh, stride_qt, stride_qd,
     stride_kb, stride_kh, stride_kt, stride_kd,
@@ -583,11 +583,12 @@ def _fb_attn_bwd_dkv_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
+    """Fused in-kernel GQA dK/dV backward: loads K,V once per KV head and reduces all G query heads in FP32 registers."""
     nb = tl.program_id(0)
-    bh = tl.program_id(1)
-    b = bh // H_Q
-    hq = bh % H_Q
-    hkv = hq // (H_Q // H_KV)
+    bh_kv = tl.program_id(1)
+    b = bh_kv // H_KV
+    hkv = bh_kv % H_KV
+    g_rep = H_Q // H_KV
     qk_scale = sm_scale * 1.4426950408889634
 
     offs_n = nb * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -597,55 +598,59 @@ def _fb_attn_bwd_dkv_kernel(
     kn = tl.load(K + b * stride_kb + hkv * stride_kh + offs_n[:, None] * stride_kt + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
     vn = tl.load(V + b * stride_vb + hkv * stride_vh + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
 
-    q_base = Q + b * stride_qb + hq * stride_qh
-    do_base = dO + b * stride_qb + hq * stride_qh
-    lse_base = Lse + b * stride_lb + hq * stride_lh
-    d_base = D + b * stride_lb + hq * stride_lh
-
-    cnt = tl.load(ColCnt + bh * NB_KV + nb)
-    idx_base = ColIdx + bh * stride_cbh + nb * stride_ck
-    w_base = ColW + bh * stride_cbh + nb * stride_ck
-
     dk_acc = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
     dv_acc = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
 
-    for half_it in range(0, cnt * 2):
-        q_it = half_it >> 1
-        sub = half_it & 1
-        qb = tl.load(idx_base + q_it * stride_cq)
-        w_b = tl.load(w_base + q_it * stride_cq)
-        offs_m = qb * BLOCK_N + sub * SUB_M + tl.arange(0, SUB_M)
-        mask_m = offs_m < T_Q
+    for g_it in range(0, g_rep):
+        hq = hkv * g_rep + g_it
+        bh_q = b * H_Q + hq
 
-        q = tl.load(q_base + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-        do = tl.load(do_base + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-        lse = tl.load(lse_base + offs_m * stride_lt, mask=mask_m, other=0.0)
-        di = tl.load(d_base + offs_m * stride_lt, mask=mask_m, other=0.0)
+        q_base = Q + b * stride_qb + hq * stride_qh
+        do_base = dO + b * stride_qb + hq * stride_qh
+        lse_base = Lse + b * stride_lb + hq * stride_lh
+        d_base = D + b * stride_lb + hq * stride_lh
 
-        qk_t = tl.dot(kn, tl.trans(q)) * qk_scale
-        if IS_CAUSAL:
-            if qb == nb:
-                qk_t = tl.where((offs_m[None, :] >= offs_n[:, None]) & mask_m[None, :], qk_t, -float("inf"))
+        cnt = tl.load(ColCnt + bh_q * NB_KV + nb)
+        idx_base = ColIdx + bh_q * stride_cbh + nb * stride_ck
+        w_base = ColW + bh_q * stride_cbh + nb * stride_ck
+
+        for half_it in range(0, cnt * 2):
+            q_it = half_it >> 1
+            sub = half_it & 1
+            qb = tl.load(idx_base + q_it * stride_cq)
+            w_b = tl.load(w_base + q_it * stride_cq)
+            offs_m = qb * BLOCK_N + sub * SUB_M + tl.arange(0, SUB_M)
+            mask_m = offs_m < T_Q
+
+            q = tl.load(q_base + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+            do = tl.load(do_base + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+            lse = tl.load(lse_base + offs_m * stride_lt, mask=mask_m, other=0.0)
+            di = tl.load(d_base + offs_m * stride_lt, mask=mask_m, other=0.0)
+
+            qk_t = tl.dot(kn, tl.trans(q)) * qk_scale
+            if IS_CAUSAL:
+                if qb == nb:
+                    qk_t = tl.where((offs_m[None, :] >= offs_n[:, None]) & mask_m[None, :], qk_t, -float("inf"))
+                else:
+                    qk_t = tl.where(mask_m[None, :], qk_t, -float("inf"))
             else:
                 qk_t = tl.where(mask_m[None, :], qk_t, -float("inf"))
-        else:
-            qk_t = tl.where(mask_m[None, :], qk_t, -float("inf"))
 
-        p_t_w = tl.math.exp2(qk_t - lse[None, :]) * w_b
-        dv_acc += tl.dot(p_t_w.to(do.dtype), do)
-        dp_t = tl.dot(vn, tl.trans(do))
-        ds_t = p_t_w * (dp_t - di[None, :])
-        dk_acc += tl.dot(ds_t.to(q.dtype), q)
+            p_t_w = tl.math.exp2(qk_t - lse[None, :]) * w_b
+            dv_acc += tl.dot(p_t_w.to(do.dtype), do)
+            dp_t = tl.dot(vn, tl.trans(do))
+            ds_t = p_t_w * (dp_t - di[None, :])
+            dk_acc += tl.dot(ds_t.to(q.dtype), q)
 
     dk_acc *= sm_scale
     tl.store(
-        dK_q + b * stride_dkb + hq * stride_dkh + offs_n[:, None] * stride_dkt + offs_d[None, :] * stride_dkd,
-        dk_acc.to(dK_q.dtype.element_ty),
+        dK + b * stride_dkb + hkv * stride_dkh + offs_n[:, None] * stride_dkt + offs_d[None, :] * stride_dkd,
+        dk_acc.to(dK.dtype.element_ty),
         mask=mask_n[:, None],
     )
     tl.store(
-        dV_q + b * stride_dkb + hq * stride_dkh + offs_n[:, None] * stride_dkt + offs_d[None, :] * stride_dkd,
-        dv_acc.to(dV_q.dtype.element_ty),
+        dV + b * stride_dkb + hkv * stride_dkh + offs_n[:, None] * stride_dkt + offs_d[None, :] * stride_dkd,
+        dv_acc.to(dV.dtype.element_ty),
         mask=mask_n[:, None],
     )
 
@@ -1035,16 +1040,16 @@ class _FlashbackAttentionFn(torch.autograd.Function):
             num_stages=bwd_stages,
         )
 
-        dk_q = torch.empty((B, H_q, T_kv, D), dtype=k.dtype, device=dev)
-        dv_q = torch.empty((B, H_q, T_kv, D), dtype=v.dtype, device=dev)
-        _fb_attn_bwd_dkv_kernel[(nb_kv, B * H_q)](
-            q, k, v, do, lse, delta, dk_q, dv_q,
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        _fb_attn_bwd_dkv_kernel[(nb_kv, B * H_kv)](
+            q, k, v, do, lse, delta, dk, dv,
             col_idx, col_w, col_cnt,
             q.stride(0), q.stride(1), q.stride(2), q.stride(3),
             k.stride(0), k.stride(1), k.stride(2), k.stride(3),
             v.stride(0), v.stride(1), v.stride(2), v.stride(3),
             lse.stride(0), lse.stride(1), lse.stride(2),
-            dk_q.stride(0), dk_q.stride(1), dk_q.stride(2), dk_q.stride(3),
+            dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3),
             col_idx.stride(0), col_idx.stride(1), col_idx.stride(2),
             H_q, H_kv, T_q, T_kv, nb_kv,
             ctx.sm_scale,
@@ -1055,13 +1060,6 @@ class _FlashbackAttentionFn(torch.autograd.Function):
             num_warps=bwd_warps,
             num_stages=bwd_stages,
         )
-
-        if H_q != H_kv:
-            g = H_q // H_kv
-            dk = dk_q.view(B, H_kv, g, T_kv, D).sum(dim=2, dtype=torch.float32).to(k.dtype)
-            dv = dv_q.view(B, H_kv, g, T_kv, D).sum(dim=2, dtype=torch.float32).to(v.dtype)
-        else:
-            dk, dv = dk_q, dv_q
 
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None
 

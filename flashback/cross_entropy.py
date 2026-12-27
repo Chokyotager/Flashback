@@ -313,6 +313,7 @@ def cross_entropy(
     weight: torch.Tensor,
     targets: torch.Tensor,
     *,
+    mask: Optional[torch.Tensor] = None,
     chunk_size: int = 1024,
     alpha: float = 16.0,
     beta: float = 1.0,
@@ -328,6 +329,7 @@ def cross_entropy(
         hidden: `[..., D]` final hidden states on CUDA (BF16/FP16/FP32).
         weight: `[V, D]` LM-head weight matrix on CUDA.
         targets: `[...]` integer target token IDs on CUDA.
+        mask: Optional `[...]` boolean/int mask (`1` = include token, `0` = ignore; combined with `ignore_index`).
         chunk_size: Token chunk size for exact forward (controls peak logit VRAM).
         alpha: OptHT inclusion multiplier (`pi_v = clamp(alpha * Score[v]^beta, pi_min, 1)`).
         beta: OptHT power-law exponent (1.0 or 0.75).
@@ -339,6 +341,10 @@ def cross_entropy(
     """
     if score_mode not in ("p_sum", "hybrid"):
         raise ValueError(f"Unknown score_mode={score_mode!r}; expected 'p_sum' or 'hybrid'.")
+    if mask is not None:
+        if tuple(mask.shape) != tuple(targets.shape):
+            raise ValueError(f"mask shape {tuple(mask.shape)} must match targets shape {tuple(targets.shape)}")
+        targets = torch.where(mask.to(device=targets.device) != 0, targets, torch.full_like(targets, ignore_index))
     return _FlashbackCrossEntropyFn.apply(
         hidden, weight, targets, chunk_size, alpha, beta, pi_min, score_mode, ignore_index, reduction, seed
     )

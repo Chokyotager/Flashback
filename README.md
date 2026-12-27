@@ -26,9 +26,15 @@ out_sp = flashback.attention(q, k, v, is_causal=True, mode="sparse_fwd", tau=0.9
 # Shared-prefix group attention for GRPO / Dr. GRPO (`G` completions sharing one `P`-token prompt)
 o_pre, o_comp = flashback.prefix_attention(q_pre, k_pre, v_pre, q_comp, k_comp, v_comp)
 
-# Fused LM-head losses (exact chunked forward + unbiased OptHT sparse backward)
-loss_ce = flashback.cross_entropy(hidden, lm_head.weight, targets)
-loss_kl = flashback.kl_div(h_s, w_s, h_t, w_t, reverse=True)  # reverse=False for distillation
+# Drop-in HuggingFace integration (Attention + fused ExHT LM-head, automatic decode/padding fallback)
+flashback.register_transformers()
+# model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", attn_implementation="flashback")
+# or patch an existing model in-place (reversibly via flashback.unpatch_model(model)):
+# flashback.patch_model(model, attn=True, cross_entropy=True)
+
+# Fused LM-head losses (exact chunked forward + unbiased OptHT sparse backward + per-token mask)
+loss_ce = flashback.cross_entropy(hidden, lm_head.weight, targets, mask=loss_mask)
+loss_kl = flashback.kl_div(h_s, w_s, h_t, w_t, mask=loss_mask, reverse=True)  # reverse=False for distillation
 
 # 2D Block-HT InfoNCE / CLIP (never materialises [N, M]) & differentiable memory retrieval
 loss_clip = flashback.infonce(img_emb, txt_emb, temperature=0.05, symmetric=True)
@@ -103,13 +109,13 @@ When exact hot blocks capture $`1 - \epsilon \ge \tau`$ of softmax mass, adding 
 
 | Primitive & Workload | PyTorch / FA2 | Flashback (`exact_fwd` / `sparse_fwd`) | Speedup | Peak VRAM |
 | :--- | :---: | :---: | :---: | :---: |
-| **`attention`** (Causal Qwen3 `12k`, `Hq=16, Hkv=8`) | `37.58 ms` | `20.67 ms` / **`15.54 ms`** (`8.57 ms` bwd) | **`1.82×` / `2.42×`** | — |
-| **`attention`** (Bidirectional DiT `12k`, `H=16`) | `73.22 ms` | `33.62 ms` / **`7.37 ms`** | **`2.18×` / `9.94×`** | — |
-| **`prefix_attention`** (GRPO `G=16, P=8k, C=1k`) | `350.81 ms` | `52.44 ms` / **`32.61 ms`** | **`6.69×` / `10.76×`** | **`6.0×` less** |
-| **`retrieve`** (`65,536` memory slots, `T_q=2k`) | `33.21 ms` | `17.15 ms` / **`5.28 ms`** | **`1.94×` / `6.29×`** | — |
-| **`cross_entropy`** (`V=151,936, T=2048`) | `61.27 ms` | **`15.83 ms`** | **`3.87×`** | **`2.4×` less** |
-| **`kl_div`** (Forward Distill / Reverse RLHF `V=152k`) | `117.9` / `133.0 ms` | **`34.7 ms`** / **`33.1 ms`** | **`3.40×` / `4.01×`** | **`7.4×–8.4×` less** |
-| **`infonce`** (Symmetric CLIP `16k`; `32k` avoids OOM) | `72.51 ms` / OOM | **`64.69 ms`** / **`160.3 ms`** | **`1.12×`** / **no-OOM** | **`24.8×` less** |
+| **`attention`** (Causal Qwen3 `12k`, `Hq=16, Hkv=8`) | `37.32 ms` | `19.93 ms` / **`15.12 ms`** (`7.98 ms` bwd) | **`1.87×` / `2.47×`** | — |
+| **`attention`** (Bidirectional DiT `12k`, `H=16`) | `72.78 ms` | `33.12 ms` / **`7.37 ms`** | **`2.20×` / `9.87×`** | — |
+| **`prefix_attention`** (GRPO `G=16, P=8k, C=1k`) | `349.07 ms` | `51.15 ms` / **`31.60 ms`** | **`6.82×` / `11.05×`** | **`6.0×` less** |
+| **`retrieve`** (`65,536` memory slots, `T_q=2k`) | `36.51 ms` | `17.34 ms` / **`5.28 ms`** | **`2.11×` / `6.91×`** | — |
+| **`cross_entropy`** (`V=151,936, T=2048`) | `61.10 ms` | **`15.75 ms`** | **`3.88×`** | **`2.4×` less** |
+| **`kl_div`** (Forward Distill / Reverse RLHF `V=152k`) | `117.7` / `132.8 ms` | **`50.2 ms`** / **`32.2 ms`** | **`2.34×` / `4.12×`** | **`7.4×–8.4×` less** |
+| **`infonce`** (Symmetric CLIP `16k`; `32k` avoids OOM) | `72.43 ms` / OOM | **`64.31 ms`** / **`159.0 ms`** | **`1.13×`** / **no-OOM** | **`24.8×` less** |
 
 ---
 
@@ -117,6 +123,7 @@ When exact hot blocks capture $`1 - \epsilon \ge \tau`$ of softmax mass, adding 
 
 ```bash
 pip install -e .
+python tests/test_cpu_and_hf.py
 python tests/test_flashback.py
 python benchmarks/bench_flashback.py
 python benchmarks/bench_primitives.py

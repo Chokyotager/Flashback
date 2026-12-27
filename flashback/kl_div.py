@@ -33,59 +33,7 @@ import triton.language as tl
 # ============================================================================
 
 @triton.jit
-def _fb_kl_lse_kernel(
-    Zs, Zt, LseS, LseT, Mask,
-    stride_zst, stride_zsv,
-    stride_ztt, stride_ztv,
-    C, V,
-    inv_temp,
-    HAS_MASK: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-):
-    """One program per token row `t` in chunk [0..C): exact Lse_s[t] and Lse_t[t] (nat log)."""
-    t = tl.program_id(0)
-    if t >= C:
-        return
-    if HAS_MASK:
-        m_valid = tl.load(Mask + t)
-        if m_valid == 0:
-            tl.store(LseS + t, 0.0)
-            tl.store(LseT + t, 0.0)
-            return
-
-    zs_row = Zs + t * stride_zst
-    zt_row = Zt + t * stride_ztt
-    ms = -float("inf")
-    ss = 0.0
-    mt = -float("inf")
-    st = 0.0
-
-    for vs in range(0, V, BLOCK_V):
-        offs_v = vs + tl.arange(0, BLOCK_V)
-        mv = offs_v < V
-        zs_b = tl.load(zs_row + offs_v * stride_zsv, mask=mv, other=-float("inf")).to(tl.float32) * inv_temp
-        zt_b = tl.load(zt_row + offs_v * stride_ztv, mask=mv, other=-float("inf")).to(tl.float32) * inv_temp
-
-        ms_b = tl.max(zs_b, 0)
-        ms_n = tl.maximum(ms, ms_b)
-        ss = ss * tl.math.exp2((ms - ms_n) * 1.4426950408889634) + tl.sum(
-            tl.where(mv, tl.math.exp2((zs_b - ms_n) * 1.4426950408889634), 0.0), 0
-        )
-        ms = ms_n
-
-        mt_b = tl.max(zt_b, 0)
-        mt_n = tl.maximum(mt, mt_b)
-        st = st * tl.math.exp2((mt - mt_n) * 1.4426950408889634) + tl.sum(
-            tl.where(mv, tl.math.exp2((zt_b - mt_n) * 1.4426950408889634), 0.0), 0
-        )
-        mt = mt_n
-
-    tl.store(LseS + t, ms + tl.math.log2(tl.maximum(ss, 1.0e-30)) * 0.6931471805599453)
-    tl.store(LseT + t, mt + tl.math.log2(tl.maximum(st, 1.0e-30)) * 0.6931471805599453)
-
-
-@triton.jit
-def _fb_kl_loss_kernel(
+def _fb_kl_lse_loss_kernel(
     Zs, Zt, LseS, LseT, Mask, KlOut,
     stride_zst, stride_zsv,
     stride_ztt, stride_ztv,
@@ -95,36 +43,65 @@ def _fb_kl_loss_kernel(
     HAS_MASK: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """One program per token row `t`: exact per-token KL divergence."""
+    """Fused 1-pass streaming Triton kernel: computes exact Lse_s[t], Lse_t[t], and exact KL[t] in a single HBM read."""
     t = tl.program_id(0)
     if t >= C:
         return
     if HAS_MASK:
-        if tl.load(Mask + t) == 0:
+        m_valid = tl.load(Mask + t)
+        if m_valid == 0:
+            tl.store(LseS + t, 0.0)
+            tl.store(LseT + t, 0.0)
             tl.store(KlOut + t, 0.0)
             return
 
-    ls = tl.load(LseS + t)
-    lt = tl.load(LseT + t)
     zs_row = Zs + t * stride_zst
     zt_row = Zt + t * stride_ztt
+    ms = -float("inf")
+    ss = 0.0
+    mt = -float("inf")
+    st = 0.0
+    a_acc = 0.0
 
-    kl_acc = 0.0
     for vs in range(0, V, BLOCK_V):
         offs_v = vs + tl.arange(0, BLOCK_V)
         mv = offs_v < V
-        zs_b = tl.load(zs_row + offs_v * stride_zsv, mask=mv, other=0.0).to(tl.float32) * inv_temp
-        zt_b = tl.load(zt_row + offs_v * stride_ztv, mask=mv, other=0.0).to(tl.float32) * inv_temp
-        log_ps = zs_b - ls
-        log_pt = zt_b - lt
-        if REVERSE:
-            ps = tl.where(mv, tl.math.exp2(tl.minimum(log_ps, 0.0) * 1.4426950408889634), 0.0)
-            kl_acc += tl.sum(tl.where(mv, ps * (log_ps - log_pt), 0.0), 0)
-        else:
-            pt = tl.where(mv, tl.math.exp2(tl.minimum(log_pt, 0.0) * 1.4426950408889634), 0.0)
-            kl_acc += tl.sum(tl.where(mv, pt * (log_pt - log_ps), 0.0), 0)
+        zs_raw = tl.load(zs_row + offs_v * stride_zsv, mask=mv, other=0.0).to(tl.float32) * inv_temp
+        zt_raw = tl.load(zt_row + offs_v * stride_ztv, mask=mv, other=0.0).to(tl.float32) * inv_temp
+        zs_m = tl.where(mv, zs_raw, -float("inf"))
+        zt_m = tl.where(mv, zt_raw, -float("inf"))
 
-    tl.store(KlOut + t, tl.maximum(kl_acc, 0.0))
+        ms_b = tl.max(zs_m, 0)
+        ms_n = tl.maximum(ms, ms_b)
+        alpha_s = tl.math.exp2((ms - ms_n) * 1.4426950408889634)
+        es_b = tl.where(mv, tl.math.exp2((zs_m - ms_n) * 1.4426950408889634), 0.0)
+        ss = ss * alpha_s + tl.sum(es_b, 0)
+        ms = ms_n
+
+        mt_b = tl.max(zt_m, 0)
+        mt_n = tl.maximum(mt, mt_b)
+        alpha_t = tl.math.exp2((mt - mt_n) * 1.4426950408889634)
+        et_b = tl.where(mv, tl.math.exp2((zt_m - mt_n) * 1.4426950408889634), 0.0)
+        st = st * alpha_t + tl.sum(et_b, 0)
+        mt = mt_n
+
+        if REVERSE:
+            a_acc = a_acc * alpha_s + tl.sum(tl.where(mv, es_b * (zs_raw - zt_raw), 0.0), 0)
+        else:
+            a_acc = a_acc * alpha_t + tl.sum(tl.where(mv, et_b * (zt_raw - zs_raw), 0.0), 0)
+
+    ss_safe = tl.maximum(ss, 1.0e-30)
+    st_safe = tl.maximum(st, 1.0e-30)
+    lse_s = ms + tl.math.log2(ss_safe) * 0.6931471805599453
+    lse_t = mt + tl.math.log2(st_safe) * 0.6931471805599453
+    if REVERSE:
+        kl_val = a_acc / ss_safe + (lse_t - lse_s)
+    else:
+        kl_val = a_acc / st_safe + (lse_s - lse_t)
+
+    tl.store(LseS + t, lse_s)
+    tl.store(LseT + t, lse_t)
+    tl.store(KlOut + t, tl.maximum(kl_val, 0.0))
 
 
 @triton.jit
@@ -245,11 +222,15 @@ class _FlashbackKLDivFn(torch.autograd.Function):
         wt = teacher_weight.detach()
         T = hs2.shape[0]
         dev = hs2.device
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
         inv_temp = 1.0 / float(temperature)
 
         has_mask = mask is not None
         if has_mask:
-            m1 = (mask.reshape(-1) != 0).to(torch.int8).contiguous()
+            if tuple(mask.shape) != tuple(orig_shape):
+                raise ValueError(f"mask shape {tuple(mask.shape)} must match hidden batch/seq shape {tuple(orig_shape)}")
+            m1 = (mask.to(device=dev).reshape(-1) != 0).to(torch.int8).contiguous()
         else:
             m1 = torch.empty(1, dtype=torch.int8, device=dev)
 
@@ -274,16 +255,7 @@ class _FlashbackKLDivFn(torch.autograd.Function):
             torch.matmul(ht2[s:e], wt_t, out=zt_c)
             m_c = m1[s:e] if has_mask else m1
 
-            _fb_kl_lse_kernel[(c,)](
-                zs_c, zt_c, lse_s[s:e], lse_t[s:e], m_c,
-                zs_c.stride(0), zs_c.stride(1),
-                zt_c.stride(0), zt_c.stride(1),
-                c, V, inv_temp,
-                HAS_MASK=has_mask,
-                BLOCK_V=2048,
-                num_warps=8,
-            )
-            _fb_kl_loss_kernel[(c,)](
+            _fb_kl_lse_loss_kernel[(c,)](
                 zs_c, zt_c, lse_s[s:e], lse_t[s:e], m_c, kl_tok[s:e],
                 zs_c.stride(0), zs_c.stride(1),
                 zt_c.stride(0), zt_c.stride(1),

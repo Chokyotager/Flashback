@@ -239,16 +239,16 @@ def _run_bwd_pair(
         num_stages=bwd_stages,
     )
 
-    dk_q = torch.empty((B, H_q, T_kv, D), dtype=k.dtype, device=dev)
-    dv_q = torch.empty((B, H_q, T_kv, D), dtype=v.dtype, device=dev)
-    _fb_attn_bwd_dkv_kernel[(nb_kv, B * H_q)](
-        q, k, v, do, lse, delta, dk_q, dv_q,
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    _fb_attn_bwd_dkv_kernel[(nb_kv, B * H_kv)](
+        q, k, v, do, lse, delta, dk, dv,
         col_idx, col_w, col_cnt,
         q.stride(0), q.stride(1), q.stride(2), q.stride(3),
         k.stride(0), k.stride(1), k.stride(2), k.stride(3),
         v.stride(0), v.stride(1), v.stride(2), v.stride(3),
         lse.stride(0), lse.stride(1), lse.stride(2),
-        dk_q.stride(0), dk_q.stride(1), dk_q.stride(2), dk_q.stride(3),
+        dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3),
         col_idx.stride(0), col_idx.stride(1), col_idx.stride(2),
         H_q, H_kv, T_q, T_kv, nb_kv,
         sm_scale,
@@ -259,13 +259,6 @@ def _run_bwd_pair(
         num_warps=bwd_warps,
         num_stages=bwd_stages,
     )
-
-    if H_q != H_kv:
-        g = H_q // H_kv
-        dk = dk_q.view(B, H_kv, g, T_kv, D).sum(dim=2, dtype=torch.float32).to(k.dtype)
-        dv = dv_q.view(B, H_kv, g, T_kv, D).sum(dim=2, dtype=torch.float32).to(v.dtype)
-    else:
-        dk, dv = dk_q, dv_q
     return dq, dk, dv
 
 

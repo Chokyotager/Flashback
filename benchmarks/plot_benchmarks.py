@@ -153,10 +153,10 @@ def _scaling_bar_panel(x0: float, y0: float, w: float, h: float) -> str:
     px, py, pw, ph = x0 + pad_l, y0 + pad_t, w - pad_l - pad_r, h - pad_t - pad_b
 
     groups = [
-        ("2k", 0.95, 0.58),
-        ("4k", 1.29, 1.29),
-        ("8k", 1.65, 2.02),
-        ("12k", 1.82, 2.42),
+        ("2k", 0.95, 0.61),
+        ("4k", 1.28, 1.31),
+        ("8k", 1.72, 2.08),
+        ("12k", 1.87, 2.47),
     ]
     ymax = 2.85
 
@@ -168,7 +168,7 @@ def _scaling_bar_panel(x0: float, y0: float, w: float, h: float) -> str:
     out.append(f'<text x="{x0 + 14}" y="{y0 + 21}" font-size="12" font-weight="600" fill="{COL_TEXT}">Causal Attention Speedup vs. FA2</text>')
     out.append(f'<text x="{x0 + 14}" y="{y0 + 35}" font-size="9.5" fill="{COL_MUTED}">Real Qwen3-0.6B L14 (Hq=16, Hkv=8, D=128, Fwd+Bwd)</text>')
 
-    badge = "3.16x bwd @ 12k"
+    badge = "3.36x bwd @ 12k"
     bw = len(badge) * 5.9 + 16
     bx = x0 + w - bw - 12
     out.append(f'<rect x="{bx:.1f}" y="{y0 + 9}" width="{bw:.1f}" height="20" rx="10" fill="#dbeafe"/>')
@@ -226,15 +226,15 @@ def _primitives_bar_panel(x0: float, y0: float, w: float, h: float) -> str:
     px, py, pw, ph = x0 + pad_l, y0 + pad_t, w - pad_l - pad_r, h - pad_t - pad_b
 
     rows = [
-        ("prefix_attention (GRPO 8k, G=16)", 6.69, 10.76, "6.0x less VRAM"),
-        ("attention (DiT 12k, non-causal)", 2.18, 9.94, ""),
-        ("retrieve (64k memory slots)", 1.94, 6.29, ""),
-        ("kl_div Reverse (RLHF/GRPO)", 4.01, None, "8.4x less VRAM"),
-        ("cross_entropy (V=152k)", 3.87, None, "2.4x less VRAM"),
-        ("kl_div Forward (Distillation)", 3.40, None, "7.4x less VRAM"),
-        ("infonce (CLIP 16k; 32k no-OOM)", 1.12, None, "24.8x less VRAM"),
+        ("prefix_attention (GRPO 8k, G=16)", 6.82, 11.05, "6.0x less VRAM"),
+        ("attention (DiT 12k, non-causal)", 2.20, 9.87, ""),
+        ("retrieve (64k memory slots)", 2.11, 6.91, ""),
+        ("kl_div Reverse (RLHF/GRPO)", 4.12, None, "8.4x less VRAM"),
+        ("cross_entropy (V=152k)", 3.88, None, "2.4x less VRAM"),
+        ("kl_div Forward (Distillation)", 2.34, None, "7.4x less VRAM"),
+        ("infonce (CLIP 16k; 32k no-OOM)", 1.13, None, "24.8x less VRAM"),
     ]
-    vmax = 11.5
+    vmax = 11.8
 
     def sx(v: float) -> float:
         return px + (v / vmax) * pw

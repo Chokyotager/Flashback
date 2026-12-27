@@ -513,6 +513,167 @@ def test_prefix_attention_exact_and_unbiased():
     print(f"PASS test_prefix_attention_exact_and_unbiased (dK_pre: {sing_dkp/n_seeds:.4f}->{e_dkp:.4f}, dQ_comp: {sing_dqc/n_seeds:.4f}->{e_dqc:.4f})")
 
 
+def test_gqa_in_kernel_dkv_ratios():
+    """Verify fused in-kernel GQA dK/dV reduction across G=1, 2, 4, 8 (up to Llama-3-70B 8:1 GQA)."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41)
+    for (Hq, Hkv, is_causal) in [(8, 8, True), (16, 8, True), (16, 4, True), (16, 2, True), (16, 2, False)]:
+        B, T, D = 1, 289, 128
+        q = torch.randn(B, Hq, T, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(B, Hkv, T, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(B, Hkv, T, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        do = torch.randn_like(q)
+
+        g = Hq // Hkv
+        qr, kr, vr = q.detach().float().requires_grad_(True), k.detach().float().requires_grad_(True), v.detach().float().requires_grad_(True)
+        o_ref = F.scaled_dot_product_attention(qr, _repeat_kv(kr, g), _repeat_kv(vr, g), is_causal=is_causal)
+        dqr, dkr, dvr = torch.autograd.grad((o_ref * do.float()).sum(), (qr, kr, vr))
+
+        o_fb = flashback.attention(q, k, v, is_causal=is_causal, mode="exact_fwd", pi_min=1.0, seed=7)
+        dq_fb, dk_fb, dv_fb = torch.autograd.grad((o_fb * do).sum(), (q, k, v))
+        assert dk_fb.shape == k.shape and dv_fb.shape == v.shape
+        assert _rel_err(o_fb, o_ref) < 1.5e-2
+        assert _rel_err(dq_fb, dqr) < 2.5e-2
+        assert _rel_err(dk_fb, dkr) < 2.5e-2
+        assert _rel_err(dv_fb, dvr) < 2.5e-2
+    print("PASS test_gqa_in_kernel_dkv_ratios (G=1, 2, 4, 8 causal & non-causal)")
+
+
+def test_masks_and_edge_cases():
+    """Verify per-token mask in kl_div (1-pass fused LSE+KL, BF16, all-zero mask, reductions) and cross_entropy."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(53)
+    B, S, D, V = 2, 64, 96, 3001  # non-multiple of BLOCK_V=2048
+
+    hs = torch.randn(B, S, D, device=dev, dtype=torch.bfloat16)
+    ws = torch.randn(V, D, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(D))
+    ht = torch.randn(B, S, D, device=dev, dtype=torch.bfloat16)
+    wt = torch.randn(V, D, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(D))
+    mask = torch.ones(B, S, device=dev, dtype=torch.bool)
+    mask[0, :20] = False
+    mask[1, 40:] = False
+
+    # 1. kl_div BF16 reductions + partial mask + all-zero mask (Forward & Reverse KL)
+    for reverse in (False, True):
+        for red in ("mean", "sum", "none"):
+            hs_r = hs.float().requires_grad_(True)
+            ws_r = ws.float().requires_grad_(True)
+            lps = F.log_softmax(torch.matmul(hs_r.reshape(-1, D), ws_r.t()), dim=-1)
+            lpt = F.log_softmax(torch.matmul(ht.float().reshape(-1, D), wt.float().t()), dim=-1)
+            kl_r = (lps.exp() * (lps - lpt)).sum(-1) if reverse else (lpt.exp() * (lpt - lps)).sum(-1)
+            m_f = mask.reshape(-1)
+            kl_r = torch.where(m_f, kl_r, torch.zeros_like(kl_r))
+            if red == "mean":
+                loss_r = kl_r.sum() / m_f.sum().float()
+                g_out = torch.tensor(1.0, device=dev)
+            elif red == "sum":
+                loss_r = kl_r.sum()
+                g_out = torch.tensor(1.0, device=dev)
+            else:
+                loss_r = kl_r.view(B, S)
+                g_out = torch.randn(B, S, device=dev)
+            dhs_r, dws_r = torch.autograd.grad(loss_r, (hs_r, ws_r), grad_outputs=g_out)
+
+            hs_f = hs.clone().requires_grad_(True)
+            ws_f = ws.clone().requires_grad_(True)
+            loss_f = flashback.kl_div(hs_f, ws_f, ht, wt, mask=mask, reverse=reverse, chunk_size=32, pi_min=1.0, reduction=red)
+            dhs_f, dws_f = torch.autograd.grad(loss_f, (hs_f, ws_f), grad_outputs=g_out)
+            assert _rel_err(loss_f, loss_r) < 1e-2
+            assert _rel_err(dhs_f, dhs_r) < 3e-2
+            assert _rel_err(dws_f, dws_r) < 3e-2
+            # Masked token gradients must be strictly zero
+            assert float(dhs_f[0, :20].abs().max().item()) == 0.0
+            assert float(dhs_f[1, 40:].abs().max().item()) == 0.0
+
+        # All-zero mask must yield exact 0 loss and finite zero gradients (no NaN)
+        zmask = torch.zeros(B, S, device=dev, dtype=torch.bool)
+        hs_z = hs.clone().requires_grad_(True)
+        ws_z = ws.clone().requires_grad_(True)
+        lz = flashback.kl_div(hs_z, ws_z, ht, wt, mask=zmask, reverse=reverse, chunk_size=32, pi_min=1.0)
+        lz.backward()
+        assert float(lz.item()) == 0.0 and torch.isfinite(hs_z.grad).all() and float(hs_z.grad.abs().max().item()) == 0.0
+
+    # 2. cross_entropy(..., mask=...) combined with ignore_index + all-zero mask
+    targets = torch.randint(0, V, (B, S), device=dev, dtype=torch.long)
+    targets[1, :5] = -100
+    h_ce = hs.clone().requires_grad_(True)
+    w_ce = ws.clone().requires_grad_(True)
+    l_ce = flashback.cross_entropy(h_ce, w_ce, targets, mask=mask, chunk_size=32, pi_min=1.0)
+    l_ce.backward()
+    masked_tgts = torch.where(mask, targets, torch.full_like(targets, -100))
+    l_ref = F.cross_entropy(torch.matmul(hs.float().reshape(-1, D), ws.float().t()), masked_tgts.reshape(-1), ignore_index=-100)
+    assert abs(float(l_ce.item()) - float(l_ref.item())) < 1e-2
+    assert float(h_ce.grad[0, :20].abs().max().item()) == 0.0
+    print("PASS test_masks_and_edge_cases (kl_div 1-pass LSE+KL + mask, cross_entropy mask)")
+
+
+def test_huggingface_integration_cuda():
+    """Verify flashback.register_transformers, patch_model, and unpatch_model on a real Qwen3ForCausalLM on CUDA."""
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        print("SKIP test_huggingface_integration_cuda (transformers Qwen3 not installed)")
+        return
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(61)
+    cfg = Qwen3Config(
+        vocab_size=2048,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=512,
+    )
+    model = Qwen3ForCausalLM(cfg).to(device=dev, dtype=torch.bfloat16)
+    base_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    ids = torch.randint(0, cfg.vocab_size, (2, 160), device=dev, dtype=torch.long)
+    labels = ids.clone()
+    labels[:, :16] = -100
+
+    # Baseline exact SDPA + CE
+    model.zero_grad(set_to_none=True)
+    out_ref = model(input_ids=ids, labels=labels)
+    out_ref.loss.backward()
+    g_q_ref = model.model.layers[0].self_attn.q_proj.weight.grad.detach().clone()
+    g_lm_ref = model.lm_head.weight.grad.detach().clone()
+
+    # Patched Flashback (full pi_min=1.0 for exact parity check)
+    model.load_state_dict(base_sd)
+    model.zero_grad(set_to_none=True)
+    flashback.patch_model(model, attn=True, cross_entropy=True, mode="exact_fwd", pi_min=1.0, ce_pi_min=1.0)
+    out_fb = model(input_ids=ids, labels=labels)
+    assert out_fb.logits is None, "patch_model should avoid materialising [B, T, V] logits when labels are given"
+    out_fb.loss.backward()
+    g_q_fb = model.model.layers[0].self_attn.q_proj.weight.grad.detach().clone()
+    g_lm_fb = model.lm_head.weight.grad.detach().clone()
+
+    assert abs(float(out_fb.loss.item()) - float(out_ref.loss.item())) < 2e-2
+    assert _rel_err(g_q_fb, g_q_ref) < 3e-2
+    assert _rel_err(g_lm_fb, g_lm_ref) < 3e-2
+
+    # Fallback paths while patched: (a) labels=None returns logits, (b) padded attention_mask, (c) decode T_q=1
+    with torch.no_grad():
+        out_logits = model(input_ids=ids[:, :32])
+        assert out_logits.logits is not None and out_logits.logits.shape == (2, 32, cfg.vocab_size)
+        pad_mask = torch.ones(2, 32, device=dev, dtype=torch.long)
+        pad_mask[1, 20:] = 0
+        out_pad = model(input_ids=ids[:, :32], attention_mask=pad_mask, labels=ids[:, :32])
+        assert torch.isfinite(out_pad.loss)
+        out_dec = model(input_ids=ids[:, :1], use_cache=True)
+        assert out_dec.logits.shape == (2, 1, cfg.vocab_size)
+
+    # Restore via unpatch_model
+    flashback.unpatch_model(model)
+    assert model.config._attn_implementation != "flashback"
+    with torch.no_grad():
+        out_restored = model(input_ids=ids[:, :16], labels=ids[:, :16])
+        assert out_restored.logits is not None
+    print("PASS test_huggingface_integration_cuda (Qwen3 patch_model + fallbacks + unpatch_model)")
+
+
 if __name__ == "__main__":
     test_attention_exact_fwd_and_full_bwd_parity()
     test_attention_exact_fwd_ht_bwd_unbiased()
@@ -522,4 +683,7 @@ if __name__ == "__main__":
     test_cross_entropy_exact_and_unbiased()
     test_kl_div_fwd_and_reverse_unbiased()
     test_infonce_exact_symmetric_and_unbiased()
-    print("\nALL 8 FLASHBACK TEST SUITES PASSED!")
+    test_gqa_in_kernel_dkv_ratios()
+    test_masks_and_edge_cases()
+    test_huggingface_integration_cuda()
+    print("\nALL 11 FLASHBACK TEST SUITES PASSED!")
