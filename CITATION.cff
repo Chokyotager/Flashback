@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Flashback: unbiased Horvitz-Thompson sparse softmax primitives in Triton"
+authors:
+  - family-names: "Lam"
+    given-names: "Hilbert Yuen In"
+    orcid: "https://orcid.org/0000-0001-6129-2703"
+url: "https://github.com/Chokyotager/Flashback"
+license: MIT
