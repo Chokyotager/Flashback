@@ -102,6 +102,7 @@ def run_single_seed(
     seed: int,
     seed_idx: int,
     steps: int,
+    accum: int,
     eval_every: int,
     seq_len: int,
     lr: float,
@@ -119,21 +120,24 @@ def run_single_seed(
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     # Distinct C4 token slice per seed so Exact baseline also has realistic multi-seed spread
-    base_off = seed_idx * (steps + 4) * (seq_len + 1)
+    base_off = seed_idx * (steps * accum + 4) * (seq_len + 1)
 
     trace = [{"step": 0, "val_loss": val0}]
     t0 = time.perf_counter()
     try:
+        seq_cursor = 0
         for st in range(1, steps + 1):
-            off = base_off + (st - 1) * (seq_len + 1)
-            ids = torch.from_numpy(np.array(train_arr[off : off + seq_len + 1], dtype=np.int64)).to(dev).unsqueeze(0)
             opt.zero_grad(set_to_none=True)
-            h = model.model(input_ids=ids[:, :-1]).last_hidden_state[0]
-            if use_exht_ce:
-                loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, alpha=16.0, beta=1.0, pi_min=1.0 / 512.0)
-            else:
-                loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, pi_min=1.0)
-            loss.backward()
+            for _ in range(accum):
+                off = base_off + seq_cursor * (seq_len + 1)
+                seq_cursor += 1
+                ids = torch.from_numpy(np.array(train_arr[off : off + seq_len + 1], dtype=np.int64)).to(dev).unsqueeze(0)
+                h = model.model(input_ids=ids[:, :-1]).last_hidden_state[0]
+                if use_exht_ce:
+                    loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, alpha=16.0, beta=1.0, pi_min=1.0 / 512.0) / accum
+                else:
+                    loss = flashback.cross_entropy(h, model.lm_head.weight, ids[0, 1:], chunk_size=1024, pi_min=1.0) / accum
+                loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
@@ -179,17 +183,18 @@ def aggregate_runs(runs: list[dict]) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=str, default=os.environ.get("FLASHBACK_DATA_DIR"))
-    ap.add_argument("--steps", type=int, default=50)
-    ap.add_argument("--eval-every", type=int, default=10)
+    ap.add_argument("--steps", type=int, default=60)
+    ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--eval-every", type=int, default=12)
     ap.add_argument("--seq-len", type=int, default=4096)
-    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--lr", type=float, default=4e-5)
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     ap.add_argument("--out", type=str, default="runs/qwen_convergence.json")
     args = ap.parse_args()
 
     dev = torch.device("cuda:0")
     n_seeds = len(args.seeds)
-    train_needed = n_seeds * (args.steps + 4) * (args.seq_len + 1)
+    train_needed = n_seeds * (args.steps * args.accum + 4) * (args.seq_len + 1)
     val_needed = 4 * (args.seq_len + 1) + 8192
     train_arr = _load_split_tokens(args.data_dir, "train", min_tokens=train_needed)
     val_arr = _load_split_tokens(args.data_dir, "validation", min_tokens=val_needed)
@@ -203,12 +208,12 @@ def main():
     model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", dtype=torch.bfloat16).to(dev)
     base_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     val0 = eval_exact_val(model, val_chunks)
-    print(f"=== {n_seeds}-Seed Qwen3-0.6B Convergence (seq={args.seq_len}, {args.steps} steps, lr={args.lr}) ===", flush=True)
+    print(f"=== {n_seeds}-Seed Qwen3-0.6B Convergence (seq={args.seq_len}, {args.steps} steps x accum={args.accum}, lr={args.lr}) ===", flush=True)
     print(f"Step-0 Exact Val Loss (12.3k C4 val tokens): {val0:.5f} (PPL {math.exp(val0):.3f})\n", flush=True)
 
     methods = [
         ("exact", "Exact SDPA + Exact CE", None, False),
-        ("exact_fwd", "Flashback exact_fwd + ExHT CE", dict(mode="exact_fwd", alpha=8.0, pi_min=0.02), True),
+        ("exact_fwd", "Flashback exact_fwd + ExHT CE", dict(mode="exact_fwd", alpha=24.0, pi_min=0.02), True),
         ("sparse_ht", "Flashback sparse_fwd HT (tau=0.95) + ExHT", dict(mode="sparse_fwd", tau=0.95, m_cold=2, use_ht_fwd=True), True),
         ("sparse_trunc", "Flashback sparse_fwd trunc (tau=0.95)", dict(mode="sparse_fwd", tau=0.95, m_cold=0, use_ht_fwd=False), False),
     ]
@@ -218,6 +223,7 @@ def main():
         "gpu": torch.cuda.get_device_name(0),
         "seq_len": args.seq_len,
         "steps": args.steps,
+        "accum": args.accum,
         "eval_every": args.eval_every,
         "lr": args.lr,
         "seeds": args.seeds,
@@ -230,7 +236,7 @@ def main():
         for s_idx, seed in enumerate(args.seeds):
             r = run_single_seed(
                 model, base_state, train_arr, val_chunks, attn_kw, use_exht,
-                seed=seed, seed_idx=s_idx, steps=args.steps, eval_every=args.eval_every,
+                seed=seed, seed_idx=s_idx, steps=args.steps, accum=args.accum, eval_every=args.eval_every,
                 seq_len=args.seq_len, lr=args.lr, val0=val0,
             )
             runs.append(r)

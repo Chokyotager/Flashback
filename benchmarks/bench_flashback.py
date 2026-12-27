@@ -186,7 +186,7 @@ def bench_all(data_dir: str | None = None):
 
         def ex_tot():
             q1, k1, v1 = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)
-            flashback.attention(q1, k1, v1, mode="exact_fwd", alpha=8.0, pi_min=0.02).backward(do)
+            flashback.attention(q1, k1, v1, mode="exact_fwd", alpha=24.0, pi_min=0.02).backward(do)
 
         def sp_tot():
             q1, k1, v1 = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)
@@ -197,7 +197,7 @@ def bench_all(data_dir: str | None = None):
         ms_sb = _bench_ms(lambda: torch.autograd.grad(os_, (qs, ks, vs), do, retain_graph=True), warmup=3, iters=10)
 
         qe, ke, ve = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)
-        oe = flashback.attention(qe, ke, ve, mode="exact_fwd", alpha=8.0, pi_min=0.02)
+        oe = flashback.attention(qe, ke, ve, mode="exact_fwd", alpha=24.0, pi_min=0.02)
         ms_eb = _bench_ms(lambda: torch.autograd.grad(oe, (qe, ke, ve), do, retain_graph=True), warmup=3, iters=10)
 
         qp, kp, vp = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)

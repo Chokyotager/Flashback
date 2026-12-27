@@ -559,7 +559,7 @@ def prefix_attention(
     *,
     sm_scale: Optional[float] = None,
     mode: str = "exact_fwd",
-    alpha: float = 8.0,
+    alpha: float = 24.0,
     pi_min: float = 0.02,
     tau: float = 0.95,
     m_cold: int = 2,

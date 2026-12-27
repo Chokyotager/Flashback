@@ -164,7 +164,7 @@ def bench_dit_and_retrieve():
 
         def ex_fn():
             q1, k1, v1 = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)
-            flashback.attention(q1, k1, v1, is_causal=False, mode="exact_fwd", alpha=8.0, pi_min=0.02).backward(do)
+            flashback.attention(q1, k1, v1, is_causal=False, mode="exact_fwd", alpha=24.0, pi_min=0.02).backward(do)
 
         def sp_fn():
             q1, k1, v1 = q.detach().requires_grad_(True), k.detach().requires_grad_(True), v.detach().requires_grad_(True)
@@ -196,7 +196,7 @@ def bench_dit_and_retrieve():
 
         def ex_ret():
             q1, k1, v1 = queries.detach().requires_grad_(True), keys.detach().requires_grad_(True), vals.detach().requires_grad_(True)
-            flashback.retrieve(q1, k1, v1, mode="exact_fwd", alpha=8.0, pi_min=0.02).backward(do)
+            flashback.retrieve(q1, k1, v1, mode="exact_fwd", alpha=24.0, pi_min=0.02).backward(do)
 
         def sp_ret():
             q1, k1, v1 = queries.detach().requires_grad_(True), keys.detach().requires_grad_(True), vals.detach().requires_grad_(True)
@@ -250,7 +250,7 @@ def bench_prefix_attention():
         def fb_ex():
             qp1, kp1, vp1 = qp.detach().requires_grad_(True), kp.detach().requires_grad_(True), vp.detach().requires_grad_(True)
             qc1, kc1, vc1 = qc.detach().requires_grad_(True), kc.detach().requires_grad_(True), vc.detach().requires_grad_(True)
-            _, oc = flashback.prefix_attention(qp1, kp1, vp1, qc1, kc1, vc1, mode="exact_fwd", alpha=8.0, pi_min=0.02)
+            _, oc = flashback.prefix_attention(qp1, kp1, vp1, qc1, kc1, vc1, mode="exact_fwd", alpha=24.0, pi_min=0.02)
             oc.backward(doc)
         fb_ex()
         mb_ex = torch.cuda.max_memory_allocated(dev) / 1e6

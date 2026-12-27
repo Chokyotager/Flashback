@@ -88,28 +88,28 @@ When exact hot blocks capture $`1 - \epsilon \ge \tau`$ of softmax mass, adding 
 
 ## Benchmarks (RTX 4070 `sm_89`, BF16)
 
-### 3-Seed Convergence: 28-Layer `Qwen3-0.6B` (`seq=4096`, 200 steps, C4, Held-Out Exact Val)
+### 3-Seed Convergence: 28-Layer `Qwen3-0.6B` (`seq=4096`, `~1M` tok/seed, C4, Held-Out Exact Val)
 
-| Method (3 seeds `42, 43, 44`, `819k` tok/seed) | Exact Val Loss (min–max) | ΔVal vs. Exact | Val PPL | E2E Time |
+| Method (3 seeds `42, 43, 44`, `60` steps × `accum=4`) | Exact Val Loss (min–max) | ΔVal vs. Exact | Val PPL | E2E Time |
 | :--- | :---: | :---: | :---: | :---: |
-| Exact SDPA + Exact CE | `2.9534` (`2.9529–2.9543`) | `0.0000` | `19.17` | `121.9 s` (`1.00×`) |
-| **Flashback `exact_fwd` + `ExHT` CE** | **`2.9563`** (`2.9549–2.9573`) | **`+0.0029`** | `19.23` | **`112.0 s` (`1.09×`)** |
-| **Flashback `sparse_fwd` HT + `ExHT` CE** | **`2.9550`** (`2.9547–2.9554`) | **`+0.0016`** | **`19.20`** | **`115.7 s` (`1.05×`)** |
-| `sparse_fwd` `trunc` (no HT, Exact CE) | `2.9621` (`2.9620–2.9622`) | `+0.0087` | `19.34` | `125.2 s` (`0.97×`) |
+| Exact SDPA + Exact CE | `2.9441` (`2.9430–2.9453`) | `0.0000` | `18.99` | `141.3 s` (`1.00×`) |
+| **Flashback `exact_fwd` + `ExHT` CE** | **`2.9447`** (`2.9434–2.9459`) | **`+0.0005`** | **`19.01`** | **`132.0 s` (`1.07×`)** |
+| **Flashback `sparse_fwd` HT + `ExHT` CE** | **`2.9460`** (`2.9452–2.9465`) | **`+0.0019`** | `19.03` | **`132.4 s` (`1.07×`)** |
+| `sparse_fwd` `trunc` (no HT, Exact CE) | `2.9541` (`2.9538–2.9544`) | `+0.0100` | `19.19` | `144.9 s` (`0.98×`) |
 
-*Step-0 exact validation loss (12.3k C4 val tokens): `3.2294` (PPL `25.26`). Over 200 steps (`2.46M` unique C4 tokens across 3 seeds), `sparse_fwd` HT + `ExHT` cut drift by **`5.4×`** compared to deterministic top-`k` truncation (`+0.0016` vs. `+0.0087` nats) while running `1.05×` faster E2E.*
+*Step-0 exact validation loss (12.3k C4 val tokens): `3.2294` (PPL `25.26`). Over `2.95M` unique C4 tokens across 3 seeds (`16,384` tok/step), the default strictly unbiased full stack (`exact_fwd` + `ExHT`) tracks Exact within `+0.0005` nats (`18×` tighter than deterministic top-`k` truncation) while running `1.07×` faster end-to-end even at `seq=4096`.*
 
 ### Primitive Speedups & Peak VRAM vs. PyTorch / FlashAttention-2
 
 | Primitive & Workload | PyTorch / FA2 | Flashback (`exact_fwd` / `sparse_fwd`) | Speedup | Peak VRAM |
 | :--- | :---: | :---: | :---: | :---: |
-| **`attention`** (Causal Qwen3 `12k`, `Hq=16, Hkv=8`) | `37.35 ms` | `18.29 ms` / **`15.59 ms`** (`6.28 ms` bwd) | **`2.04×` / `2.40×`** | — |
-| **`attention`** (Bidirectional DiT `12k`, `H=16`) | `72.87 ms` | `33.41 ms` / **`7.30 ms`** | **`2.18×` / `9.98×`** | — |
-| **`prefix_attention`** (GRPO `G=16, P=8k, C=1k`) | `348.01 ms` | `51.68 ms` / **`32.58 ms`** | **`6.73×` / `10.68×`** | **`6.0×` less** |
-| **`retrieve`** (`65,536` memory slots, `T_q=2k`) | `33.19 ms` | `17.01 ms` / **`5.27 ms`** | **`1.95×` / `6.30×`** | — |
-| **`cross_entropy`** (`V=151,936, T=2048`) | `60.95 ms` | **`15.72 ms`** | **`3.88×`** | **`2.4×` less** |
-| **`kl_div`** (Forward Distill / Reverse RLHF `V=152k`) | `117.5` / `132.9 ms` | **`52.5 ms`** / **`35.0 ms`** | **`2.24×` / `3.79×`** | **`7.4×–8.4×` less** |
-| **`infonce`** (Symmetric CLIP `16k`; `32k` avoids OOM) | `72.46 ms` / OOM | **`64.16 ms`** / **`159.5 ms`** | **`1.13×`** / **no-OOM** | **`24.8×` less** |
+| **`attention`** (Causal Qwen3 `12k`, `Hq=16, Hkv=8`) | `37.58 ms` | `20.67 ms` / **`15.54 ms`** (`8.57 ms` bwd) | **`1.82×` / `2.42×`** | — |
+| **`attention`** (Bidirectional DiT `12k`, `H=16`) | `73.22 ms` | `33.62 ms` / **`7.37 ms`** | **`2.18×` / `9.94×`** | — |
+| **`prefix_attention`** (GRPO `G=16, P=8k, C=1k`) | `350.81 ms` | `52.44 ms` / **`32.61 ms`** | **`6.69×` / `10.76×`** | **`6.0×` less** |
+| **`retrieve`** (`65,536` memory slots, `T_q=2k`) | `33.21 ms` | `17.15 ms` / **`5.28 ms`** | **`1.94×` / `6.29×`** | — |
+| **`cross_entropy`** (`V=151,936, T=2048`) | `61.27 ms` | **`15.83 ms`** | **`3.87×`** | **`2.4×` less** |
+| **`kl_div`** (Forward Distill / Reverse RLHF `V=152k`) | `117.9` / `133.0 ms` | **`34.7 ms`** / **`33.1 ms`** | **`3.40×` / `4.01×`** | **`7.4×–8.4×` less** |
+| **`infonce`** (Symmetric CLIP `16k`; `32k` avoids OOM) | `72.51 ms` / OOM | **`64.69 ms`** / **`160.3 ms`** | **`1.12×`** / **no-OOM** | **`24.8×` less** |
 
 ---
 
@@ -120,7 +120,7 @@ pip install -e .
 python tests/test_flashback.py
 python benchmarks/bench_flashback.py
 python benchmarks/bench_primitives.py
-python benchmarks/qwen_train_compare.py --steps 200 --eval-every 25 --seeds 42 43 44
+python benchmarks/qwen_train_compare.py --steps 60 --accum 4 --eval-every 12 --lr 4e-5 --seeds 42 43 44
 python benchmarks/plot_benchmarks.py
 ```
 
