@@ -88,16 +88,16 @@ When exact hot blocks capture $`1 - \epsilon \ge \tau`$ of softmax mass, adding 
 
 ## Benchmarks (RTX 4070 `sm_89`, BF16)
 
-### 3-Seed Convergence: 28-Layer `Qwen3-0.6B` (`seq=4096`, 50 steps, C4, Held-Out Exact Val)
+### 3-Seed Convergence: 28-Layer `Qwen3-0.6B` (`seq=4096`, 200 steps, C4, Held-Out Exact Val)
 
-| Method (3 seeds `42, 43, 44`) | Exact Val Loss (min–max) | ΔVal vs. Exact | Val PPL | E2E Time |
+| Method (3 seeds `42, 43, 44`, `819k` tok/seed) | Exact Val Loss (min–max) | ΔVal vs. Exact | Val PPL | E2E Time |
 | :--- | :---: | :---: | :---: | :---: |
-| Exact SDPA + Exact CE | `2.9832` (`2.9807–2.9846`) | `0.0000` | `19.75` | `31.8 s` (`1.00×`) |
-| **Flashback `exact_fwd` + `ExHT` CE** | **`2.9856`** (`2.9832–2.9868`) | **`+0.0025`** | `19.80` | **`29.4 s` (`1.08×`)** |
-| **Flashback `sparse_fwd` HT + `ExHT` CE** | **`2.9824`** (`2.9799–2.9837`) | **`-0.0008`** | **`19.73`** | **`30.3 s` (`1.05×`)** |
-| `sparse_fwd` `trunc` (no HT, Exact CE) | `2.9902` (`2.9872–2.9924`) | `+0.0070` | `19.89` | `32.7 s` (`0.97×`) |
+| Exact SDPA + Exact CE | `2.9534` (`2.9529–2.9543`) | `0.0000` | `19.17` | `121.9 s` (`1.00×`) |
+| **Flashback `exact_fwd` + `ExHT` CE** | **`2.9563`** (`2.9549–2.9573`) | **`+0.0029`** | `19.23` | **`112.0 s` (`1.09×`)** |
+| **Flashback `sparse_fwd` HT + `ExHT` CE** | **`2.9550`** (`2.9547–2.9554`) | **`+0.0016`** | **`19.20`** | **`115.7 s` (`1.05×`)** |
+| `sparse_fwd` `trunc` (no HT, Exact CE) | `2.9621` (`2.9620–2.9622`) | `+0.0087` | `19.34` | `125.2 s` (`0.97×`) |
 
-*Step-0 exact validation loss (12.3k C4 val tokens): `3.2294` (PPL `25.26`). `sparse_fwd` HT + `ExHT` beat Exact SDPA + CE on all 3 seeds and cut drift far below deterministic top-`k` truncation.*
+*Step-0 exact validation loss (12.3k C4 val tokens): `3.2294` (PPL `25.26`). Over 200 steps (`2.46M` unique C4 tokens across 3 seeds), `sparse_fwd` HT + `ExHT` cut drift by **`5.4×`** compared to deterministic top-`k` truncation (`+0.0016` vs. `+0.0087` nats) while running `1.05×` faster E2E.*
 
 ### Primitive Speedups & Peak VRAM vs. PyTorch / FlashAttention-2
 
@@ -120,7 +120,7 @@ pip install -e .
 python tests/test_flashback.py
 python benchmarks/bench_flashback.py
 python benchmarks/bench_primitives.py
-python benchmarks/qwen_train_compare.py --steps 50 --eval-every 10 --seeds 42 43 44
+python benchmarks/qwen_train_compare.py --steps 200 --eval-every 25 --seeds 42 43 44
 python benchmarks/plot_benchmarks.py
 ```
 

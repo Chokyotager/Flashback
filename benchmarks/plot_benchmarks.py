@@ -150,26 +150,30 @@ def _convergence_panel(x0: float, y0: float, w: float, h: float, conv: dict) -> 
         out.append(f'<line x1="{lx + 8}" y1="{yy}" x2="{lx + 26}" y2="{yy}" stroke="{stroke_col}" stroke-width="{sw}"{dash_attr}/>')
         out.append(f'<text x="{lx + 32}" y="{yy + 3.5}" font-size="9.8" fill="{COL_TEXT}">{label}</text>')
 
-    # Zoom inset (Steps 20..50) in the open mid-right space to clearly show 3-seed bands & HT vs trunc
+    # Zoom inset (snapped to actual eval steps >= 35% of training) to fill inset width cleanly
+    max_step = max(all_x)
+    avail_steps = sorted({p["step"] for p in methods["exact"]["trace"]})
+    z_start = next((s for s in avail_steps if s >= max_step * 0.35), avail_steps[0])
     ix, iy, iw, ih = px + pw - 208, py + 76, 202, 64
     ipx, ipy, ipw, iph = ix + 34, iy + 14, iw - 42, ih - 22
     out.append(f'<rect x="{ix}" y="{iy}" width="{iw}" height="{ih}" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>')
-    out.append(f'<text x="{ix + 6}" y="{iy + 10.5}" font-size="8.5" font-weight="600" fill="{COL_MUTED}">Zoom: Steps 20–50 (3-seed min–max)</text>')
+    out.append(f'<text x="{ix + 6}" y="{iy + 10.5}" font-size="8.5" font-weight="600" fill="{COL_MUTED}">Zoom: Steps {int(z_start)}–{int(max_step)} (3-seed min–max)</text>')
 
     z_ys = []
     for key, *_ in series:
         for p in methods[key]["trace"]:
-            if p["step"] >= 20:
+            if p["step"] >= z_start:
                 z_ys.extend([p["val_loss_min"], p["val_loss_max"]])
-    zymin, zymax = min(z_ys) - 0.002, max(z_ys) + 0.002
+    zspan = max(max(z_ys) - min(z_ys), 1e-4)
+    zymin, zymax = min(z_ys) - 0.12 * zspan, max(z_ys) + 0.12 * zspan
 
     def zsx(v: float) -> float:
-        return ipx + (v - 20.0) / 30.0 * ipw
+        return ipx + (v - z_start) / max(max_step - z_start, 1.0) * ipw
 
     def zsy(v: float) -> float:
         return ipy + iph - (v - zymin) / max(zymax - zymin, 1e-6) * iph
 
-    for zt in [2.98, 2.99, 3.00]:
+    for zt in _nice_ticks(zymin, zymax, 4):
         if zymin <= zt <= zymax:
             yy = zsy(zt)
             out.append(f'<line x1="{ipx}" y1="{yy:.1f}" x2="{ipx + ipw}" y2="{yy:.1f}" stroke="#e2e8f0" stroke-width="0.8"/>')
@@ -177,12 +181,12 @@ def _convergence_panel(x0: float, y0: float, w: float, h: float, conv: dict) -> 
     for key, _, stroke_col, fill_col, _, _, op in series:
         if fill_col is None:
             continue
-        tr = [p for p in methods[key]["trace"] if p["step"] >= 20]
+        tr = [p for p in methods[key]["trace"] if p["step"] >= z_start]
         pts = [(zsx(p["step"]), zsy(p["val_loss_max"])) for p in tr] + [(zsx(p["step"]), zsy(p["val_loss_min"])) for p in reversed(tr)]
         d = "M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in pts) + " Z"
         out.append(f'<path d="{d}" fill="{fill_col}" fill-opacity="{op}" stroke="none"/>')
     for key, _, stroke_col, _, dash, sw, _ in series:
-        tr = [p for p in methods[key]["trace"] if p["step"] >= 20]
+        tr = [p for p in methods[key]["trace"] if p["step"] >= z_start]
         pts_str = " ".join(f"{zsx(p['step']):.1f},{zsy(p['val_loss']):.1f}" for p in tr)
         dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
         out.append(f'<polyline fill="none" stroke="{stroke_col}" stroke-width="{sw * 0.85:.1f}"{dash_attr} points="{pts_str}"/>')
