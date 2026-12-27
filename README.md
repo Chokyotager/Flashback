@@ -12,6 +12,10 @@
 
 ## Quick Start
 
+```bash
+pip install flashback-torch
+```
+
 ```python
 import flashback
 
