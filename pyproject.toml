@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashback-torch"
-version = "0.2.1"
+version = "0.2.2"
 description = "Triton primitives for exact-forward, unbiased Horvitz-Thompson sparse-backward softmax operators (Attention, Cross-Entropy, KL-Div, InfoNCE, Retrieval)."
 readme = "README.md"
 license = { file = "LICENSE" }
